@@ -1,7 +1,6 @@
 name: "Close invalid questions issues"
 on:
-  schedule:
-  - cron: "*/10 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read

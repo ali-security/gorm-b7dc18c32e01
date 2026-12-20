@@ -1,23 +1,30 @@
 name: tests
 
 on:
-  push:
-    branches-ignore:
-      - 'gh-pages'
-  pull_request:
-    branches-ignore:
-      - 'gh-pages'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'go test -run regex; empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+# checked out under gorm/: logger/slog_test.go asserts a 'gorm/logger/' caller path
+defaults:
+  run:
+    working-directory: gorm
+
 jobs:
   # Label of the container job
   sqlite:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         go: ['stable', 'oldstable']
-        platform: [ubuntu-latest] # can not run in windows OS
+        platform: [ubuntu-latest, windows-latest] # windows leg added for sealing (cgo sqlite via runner mingw gcc)
     runs-on: ${{ matrix.platform }}
 
     steps:
@@ -28,18 +35,59 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=sqlite ./tests/tests_all.sh
+      shell: bash
+      env:
+        GORM_VERBOSE: "1"
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          export GITHUB_ACTION=true GORM_DIALECT=sqlite
+          (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+          { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        else
+          GITHUB_ACTION=true GORM_DIALECT=sqlite ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        fi
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        f="$RUNNER_TEMP/go-test.log"
+        [ -f "$f" ] || { echo "no test log"; exit 0; }
+        skiplist=""
+        echo "Skipped tests (name: reason):"
+        awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+        while IFS=$'\t' read -r name m; do
+          if [ -z "$m" ]; then
+            loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+            guard=""
+            if [ -n "$loc" ]; then
+              guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+            fi
+            m="bare t.Skip() under dialect guard ${guard:-not found}"
+          fi
+          echo "  SKIP $name: $m"
+          skiplist="${skiplist}${skiplist:+; }$name [$m]"
+        done < "$RUNNER_TEMP/skips.tsv"
+        echo "Failed tests:"
+        awk '/^[ \t]*--- FAIL:/' "$f"
+        echo "Package results:"
+        awk '/^(ok|FAIL)[ \t]/' "$f"
+        echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   mysql:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['mysql:9', 'mysql:8', 'mysql:5.7']
         go: ['stable', 'oldstable']
@@ -71,18 +119,59 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh
+      shell: bash
+      env:
+        GORM_VERBOSE: "1"
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          export GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True"
+          (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+          { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        else
+          GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        fi
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        f="$RUNNER_TEMP/go-test.log"
+        [ -f "$f" ] || { echo "no test log"; exit 0; }
+        skiplist=""
+        echo "Skipped tests (name: reason):"
+        awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+        while IFS=$'\t' read -r name m; do
+          if [ -z "$m" ]; then
+            loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+            guard=""
+            if [ -n "$loc" ]; then
+              guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+            fi
+            m="bare t.Skip() under dialect guard ${guard:-not found}"
+          fi
+          echo "  SKIP $name: $m"
+          skiplist="${skiplist}${skiplist:+; }$name [$m]"
+        done < "$RUNNER_TEMP/skips.tsv"
+        echo "Failed tests:"
+        awk '/^[ \t]*--- FAIL:/' "$f"
+        echo "Package results:"
+        awk '/^(ok|FAIL)[ \t]/' "$f"
+        echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   mariadb:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         dbversion: [ 'mariadb:latest' ]
         go: ['stable', 'oldstable']
@@ -114,18 +203,59 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
       - name: go mod package cache
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh
+        shell: bash
+        env:
+          GORM_VERBOSE: "1"
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            export GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True"
+            (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+            { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          else
+            GITHUB_ACTION=true GORM_DIALECT=mysql GORM_DSN="gorm:gorm@tcp(localhost:9910)/gorm?charset=utf8&parseTime=True" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/go-test.log"
+          [ -f "$f" ] || { echo "no test log"; exit 0; }
+          skiplist=""
+          echo "Skipped tests (name: reason):"
+          awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+          while IFS=$'\t' read -r name m; do
+            if [ -z "$m" ]; then
+              loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+              guard=""
+              if [ -n "$loc" ]; then
+                guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+              fi
+              m="bare t.Skip() under dialect guard ${guard:-not found}"
+            fi
+            echo "  SKIP $name: $m"
+            skiplist="${skiplist}${skiplist:+; }$name [$m]"
+          done < "$RUNNER_TEMP/skips.tsv"
+          echo "Failed tests:"
+          awk '/^[ \t]*--- FAIL:/' "$f"
+          echo "Package results:"
+          awk '/^(ok|FAIL)[ \t]/' "$f"
+          echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   postgres:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['postgres:latest', 'postgres:15', 'postgres:14', 'postgres:13']
         go: ['stable', 'oldstable']
@@ -157,18 +287,59 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=postgres GORM_DSN="user=gorm password=gorm dbname=gorm host=localhost port=9920 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh
+      shell: bash
+      env:
+        GORM_VERBOSE: "1"
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          export GITHUB_ACTION=true GORM_DIALECT=postgres GORM_DSN="user=gorm password=gorm dbname=gorm host=localhost port=9920 sslmode=disable TimeZone=Asia/Shanghai"
+          (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+          { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        else
+          GITHUB_ACTION=true GORM_DIALECT=postgres GORM_DSN="user=gorm password=gorm dbname=gorm host=localhost port=9920 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        fi
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        f="$RUNNER_TEMP/go-test.log"
+        [ -f "$f" ] || { echo "no test log"; exit 0; }
+        skiplist=""
+        echo "Skipped tests (name: reason):"
+        awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+        while IFS=$'\t' read -r name m; do
+          if [ -z "$m" ]; then
+            loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+            guard=""
+            if [ -n "$loc" ]; then
+              guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+            fi
+            m="bare t.Skip() under dialect guard ${guard:-not found}"
+          fi
+          echo "  SKIP $name: $m"
+          skiplist="${skiplist}${skiplist:+; }$name [$m]"
+        done < "$RUNNER_TEMP/skips.tsv"
+        echo "Failed tests:"
+        awk '/^[ \t]*--- FAIL:/' "$f"
+        echo "Package results:"
+        awk '/^(ok|FAIL)[ \t]/' "$f"
+        echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   sqlserver:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         go: ['stable', 'oldstable']
         platform: [ubuntu-latest] # can not run test in macOS and windows
@@ -198,18 +369,59 @@ jobs:
 
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
+      with:
+        path: gorm
 
     - name: go mod package cache
       uses: actions/cache@v4
       with:
         path: ~/go/pkg/mod
-        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+        key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
     - name: Tests
-      run: GITHUB_ACTION=true GORM_DIALECT=sqlserver GORM_DSN="sqlserver://sa:LoremIpsum86@localhost:9930?database=master" ./tests/tests_all.sh
+      shell: bash
+      env:
+        GORM_VERBOSE: "1"
+      run: |
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          export GITHUB_ACTION=true GORM_DIALECT=sqlserver GORM_DSN="sqlserver://sa:LoremIpsum86@localhost:9930?database=master"
+          (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+          { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        else
+          GITHUB_ACTION=true GORM_DIALECT=sqlserver GORM_DSN="sqlserver://sa:LoremIpsum86@localhost:9930?database=master" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+        fi
+
+    - name: Test summary
+      if: always()
+      shell: bash
+      run: |
+        f="$RUNNER_TEMP/go-test.log"
+        [ -f "$f" ] || { echo "no test log"; exit 0; }
+        skiplist=""
+        echo "Skipped tests (name: reason):"
+        awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+        while IFS=$'\t' read -r name m; do
+          if [ -z "$m" ]; then
+            loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+            guard=""
+            if [ -n "$loc" ]; then
+              guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+            fi
+            m="bare t.Skip() under dialect guard ${guard:-not found}"
+          fi
+          echo "  SKIP $name: $m"
+          skiplist="${skiplist}${skiplist:+; }$name [$m]"
+        done < "$RUNNER_TEMP/skips.tsv"
+        echo "Failed tests:"
+        awk '/^[ \t]*--- FAIL:/' "$f"
+        echo "Package results:"
+        awk '/^(ok|FAIL)[ \t]/' "$f"
+        echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   tidb:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         dbversion: [ 'v6.5.0' ]
         go: ['stable', 'oldstable']
@@ -230,19 +442,60 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
 
       - name: go mod package cache
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=tidb GORM_DSN="root:@tcp(localhost:9940)/test?charset=utf8&parseTime=True&loc=Local" ./tests/tests_all.sh
+        shell: bash
+        env:
+          GORM_VERBOSE: "1"
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            export GITHUB_ACTION=true GORM_DIALECT=tidb GORM_DSN="root:@tcp(localhost:9940)/test?charset=utf8&parseTime=True&loc=Local"
+            (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+            { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          else
+            GITHUB_ACTION=true GORM_DIALECT=tidb GORM_DSN="root:@tcp(localhost:9940)/test?charset=utf8&parseTime=True&loc=Local" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/go-test.log"
+          [ -f "$f" ] || { echo "no test log"; exit 0; }
+          skiplist=""
+          echo "Skipped tests (name: reason):"
+          awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+          while IFS=$'\t' read -r name m; do
+            if [ -z "$m" ]; then
+              loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+              guard=""
+              if [ -n "$loc" ]; then
+                guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+              fi
+              m="bare t.Skip() under dialect guard ${guard:-not found}"
+            fi
+            echo "  SKIP $name: $m"
+            skiplist="${skiplist}${skiplist:+; }$name [$m]"
+          done < "$RUNNER_TEMP/skips.tsv"
+          echo "Failed tests:"
+          awk '/^[ \t]*--- FAIL:/' "$f"
+          echo "Package results:"
+          awk '/^(ok|FAIL)[ \t]/' "$f"
+          echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
 
   gaussdb:
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         dbversion: ['opengauss/opengauss:7.0.0-RC1.B023']
         go: ['stable', 'oldstable']
@@ -267,6 +520,8 @@ jobs:
 
       - name: Check out code into the Go module directory
         uses: actions/checkout@v4
+        with:
+          path: gorm
 
       - name: Waiting for GaussDB to be ready
         run: |
@@ -304,7 +559,94 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('tests/go.mod') }}
+          key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('gorm/tests/go.mod') }}
 
       - name: Tests
-        run: GITHUB_ACTION=true GORM_DIALECT=gaussdb GORM_DSN="user=gaussdb password=Gaussdb@123 dbname=gorm host=localhost port=9950 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh
+        shell: bash
+        env:
+          GORM_VERBOSE: "1"
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            export GITHUB_ACTION=true GORM_DIALECT=gaussdb GORM_DSN="user=gaussdb password=Gaussdb@123 dbname=gorm host=localhost port=9950 sslmode=disable TimeZone=Asia/Shanghai"
+            (cd tests && go get -u -t ./... && go mod download && go mod tidy)
+            { go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./... && (cd tests && go test -race -count=1 -v -run '${{ inputs.test-filter }}' ./...); } 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          else
+            GITHUB_ACTION=true GORM_DIALECT=gaussdb GORM_DSN="user=gaussdb password=Gaussdb@123 dbname=gorm host=localhost port=9950 sslmode=disable TimeZone=Asia/Shanghai" ./tests/tests_all.sh 2>&1 | tee "$RUNNER_TEMP/go-test.log"
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/go-test.log"
+          [ -f "$f" ] || { echo "no test log"; exit 0; }
+          skiplist=""
+          echo "Skipped tests (name: reason):"
+          awk '/^=== (RUN|CONT|NAME) /{cur=$3; next} /^[ \t]+[A-Za-z0-9_]+_test\.go:[0-9]+: /{if (cur!="") {m=$0; sub(/^[ \t]+/,"",m); if (m ~ /_test\.go:[0-9]+: *$/) m=""; msg[cur]=m}; next} /^[ \t]*--- SKIP: /{print $3 "\t" msg[$3]}' "$f" > "$RUNNER_TEMP/skips.tsv"
+          while IFS=$'\t' read -r name m; do
+            if [ -z "$m" ]; then
+              loc=$(grep -rn --include='*_test.go' -E "^func ${name%%/*}\(" . | head -n 1)
+              guard=""
+              if [ -n "$loc" ]; then
+                guard=$(awk -v s="$(echo "$loc" | cut -d: -f2)" 'NR<s{next} NR>s && /^}/{exit} /^[ \t]*if /{g=$0} /t\.Skip/{sub(/^[ \t]+/,"",g); print g " (t.Skip at " FILENAME ":" NR ")"; exit}' "$(echo "$loc" | cut -d: -f1)")
+              fi
+              m="bare t.Skip() under dialect guard ${guard:-not found}"
+            fi
+            echo "  SKIP $name: $m"
+            skiplist="${skiplist}${skiplist:+; }$name [$m]"
+          done < "$RUNNER_TEMP/skips.tsv"
+          echo "Failed tests:"
+          awk '/^[ \t]*--- FAIL:/' "$f"
+          echo "Package results:"
+          awk '/^(ok|FAIL)[ \t]/' "$f"
+          echo "TEST SUMMARY: passed=$(grep -cE '^\s*--- PASS:' "$f") failed=$(grep -cE '^\s*--- FAIL:' "$f") skipped=$(grep -cE '^\s*--- SKIP:' "$f") | skipped tests with reasons: ${skiplist:-none}"
+
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up Go 1.x
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@v4
+        with:
+          path: gorm
+
+      - name: Build module zip
+        run: |
+          helper="$RUNNER_TEMP/ziphelper"
+          mkdir -p "$helper" "$RUNNER_TEMP/out"
+          cat > "$helper/main.go" <<'GOEOF'
+          package main
+
+          import (
+              "os"
+
+              "golang.org/x/mod/module"
+              "golang.org/x/mod/zip"
+          )
+
+          func main() {
+              f, err := os.Create(os.Args[3])
+              if err != nil {
+                  panic(err)
+              }
+              defer f.Close()
+              if err := zip.CreateFromDir(f, module.Version{Path: os.Args[1], Version: os.Args[2]}, os.Args[4]); err != nil {
+                  panic(err)
+              }
+          }
+          GOEOF
+          (cd "$helper" && go mod init ziphelper && go get golang.org/x/mod@v0.24.0 && go build -o zh .)
+          "$helper/zh" gorm.io/gorm v1.31.2 "$RUNNER_TEMP/out/v1.31.2.zip" "$GITHUB_WORKSPACE/gorm"
+          unzip -l "$RUNNER_TEMP/out/v1.31.2.zip" | tail -1
+
+      - name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v1.31.2.zip
+          if-no-files-found: error
